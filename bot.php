@@ -1,624 +1,816 @@
 <?php
 
+declare(strict_types=1);
+
 require_once __DIR__ . '/vendor/autoload.php';
 
+use DateTime;
+use DateTimeZone;
 use Telegram\Bot\Api;
-use Telegram\Bot\Objects\Update;
-use Telegram\Bot\Keyboard\Keyboard;
 use Telegram\Bot\Keyboard\ForceReply;
+use Telegram\Bot\Keyboard\Keyboard;
+use Telegram\Bot\Objects\Update;
+use Throwable;
 
-// ========== CONFIG ==========
-const BOT_TOKEN = "8225353587:AAFDEsuXloUGiifIAv4F10_5Gw8adq-uobA"; // (This token should be kept private in a real bot)
-const ADMIN_ID  = 5830499612;  // !!! CHANGE THIS TO YOUR ADMIN TELEGRAM USER ID !!!
-const DATA_FILE = "bot_data.json";
-const STATE_FILE = "user_states.json"; // To manage multi-step conversations
+const BOT_TOKEN = '8225353587:AAFDEsuXloUGiifIAv4F10_5Gw8adq-uobA';
+const DATA_FILE = __DIR__ . '/bot_data.json';
+const STATE_FILE = __DIR__ . '/user_states.json';
+const TEMPMAIL_API_BASE = 'https://tempmail.plus/api';
+const TEMPMAIL_DOMAINS = [
+    'mailto.plus',
+    'fexpost.com',
+    'fexbox.org',
+    'mailbox.in.ua',
+    'rover.info',
+    'chitthi.in',
+    'fextemp.com',
+    'any.pink',
+    'merepost.com',
+];
+const TEMPMAIL_USER_AGENT = 'TempMailTelegramBot/1.0 (+https://tempmail.plus)';
+const DEFAULT_MAIL_LIMIT = 5;
 
 $telegram = new Api(BOT_TOKEN);
+$data = load_data();
+$user_states = load_states();
+$users = &$data['users'];
 
-// ========== DATA HANDLING ==========
-function load_data() {
-    if (file_exists(DATA_FILE)) {
-        $data = json_decode(file_get_contents(DATA_FILE), true);
-    } else {
-        $data = [];
+if (PHP_SAPI === 'cli') {
+    echo "Temp mail bot bootstrap complete" . PHP_EOL;
+    return;
+}
+
+try {
+    $update = $telegram->getWebhookUpdate();
+    if ($update instanceof Update) {
+        handleUpdate($update);
     }
-    $data = array_merge([
-        "products" => [], // { "VPN_Name": [{"gmail": "...", "password": "..."}] }
-        "balances" => [],
-        "pending_payments" => [],
-        "unmatched_payments" => [],
-        "orders" => [],
-        "total_sales" => 0.0,
-    ], $data);
-    return $data;
+    http_response_code(200);
+    echo 'OK';
+} catch (Throwable $exception) {
+    error_log('TempMail bot error: ' . $exception->getMessage());
+    http_response_code(200);
+    echo 'OK';
 }
 
-function save_data($d) {
-    file_put_contents(DATA_FILE, json_encode($d, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
-}
+// -----------------------------------------------------------------------------
+// Core update handling
+// -----------------------------------------------------------------------------
 
-function load_states() {
-    if (file_exists(STATE_FILE)) {
-        return json_decode(file_get_contents(STATE_FILE), true);
-    }
-    return [];
-}
+function handleUpdate(Update $update): void
+{
+    global $telegram, $data, $users, $user_states;
 
-function save_states($states) {
-    file_put_contents(STATE_FILE, json_encode($states, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
-}
+    if ($message = $update->getMessage()) {
+        $uid = (string) $message->getFrom()->getId();
+        $chatId = $message->getChat()->getId();
+        $user = &ensure_user_profile($users, $uid);
+        $text = (string) ($message->getText() ?? '');
 
-
-$data               = load_data();
-$products           = &$data["products"]; // Use reference to modify directly
-$balances           = &$data["balances"];
-$pending_payments   = &$data["pending_payments"];
-$unmatched_payments = &$data["unmatched_payments"];
-$orders             = &$data["orders"];
-$total_sales        = &$data["total_sales"];
-$user_states        = load_states();
-
-
-// Updated vpn_prices structure based on your provided list
-$vpn_prices = [
-    "Express VPN" => ["price" => 30, "days" => 7],
-    "Nord VPN" => ["price" => 40, "days" => 7],
-    "PIA VPN" => ["price" => 30, "days" => 7],
-    "Surfshark" => ["price" => 30, "days" => 7],
-    "HotspotShield VPN" => ["price" => 30, "days" => 7],
-    "HMA VPN" => ["price" => 30, "days" => 7],
-    "IPVanish VPN" => ["price" => 30, "days" => 7],
-    "Cyberghost VPN" => ["price" => 15, "days" => 3], // Changed to 3 Days
-    "Vypr VPN" => ["price" => 15, "days" => 3],    // Changed to 3 Days
-    "X VPN" => ["price" => 30, "days" => 7],
-    "Pure VPN" => ["price" => 30, "days" => 7],
-    "Panda VPN" => ["price" => 15, "days" => 3],   // Changed to 3 Days
-    "Turbo VPN" => ["price" => 30, "days" => 7],
-    "Sky VPN" => ["price" => 30, "days" => 7],
-    "Potato VPN" => ["price" => 30, "days" => 7],
-    "Zoog VPN" => ["price" => 15, "days" => 3],    // Changed to 3 Days
-    "Bitdefender VPN" => ["price" => 30, "days" => 7]
-];
-
-// --- NEW: Define expected fields for each VPN type ---
-$product_fields = [
-    "ExpressVPN" => ["Gmail", "Password", "PC Key"],
-    "HMA VPN" => ["Activation Key"], // HMA will only have an activation key (adjusted key name)
-    // Default for others (if not specified here, it falls back to a generic GMail/Password)
-    // You can explicitly list other VPNs if they have unique fields.
-    // For now, if a VPN is not in this dict, it will use the default "Gmail", "Password".
-];
-// --- END NEW ---
-
-// Payment gateway number (updated to your specified number)
-const PAYMENT_NUMBER = "+8801813975847";
-
-// Helper functions
-function main_menu_markup() {
-    return Keyboard::make([
-        'keyboard' => [
-            ['🛒 Buy Products', '💰 Add Balance'],
-            ['📦 My Orders', '💳 Balance']
-        ],
-        'resize_keyboard' => true,
-        'one_time_keyboard' => false
-    ]);
-}
-
-function admin_menu_markup() {
-    return Keyboard::make([
-        'keyboard' => [
-            ['📊 Total Sales', '📈 Current Stock'],
-            ['➕ Add VPN Account', '⬅️ Main Menu (User)']
-        ],
-        'resize_keyboard' => true,
-        'one_time_keyboard' => false
-    ]);
-}
-
-function norm_text($s) {
-    if (!is_string($s)) return "";
-    return strtolower(implode(" ", array_filter(explode(" ", trim($s)))));
-}
-
-function ensure_user(&$balances, &$orders, $uid) {
-    $balances[$uid] = $balances[$uid] ?? 0.0;
-    $orders[$uid] = $orders[$uid] ?? [];
-}
-
-function parse_trx_id($text) {
-    if (preg_match('/TrxID[:\s]+([A-Za-z0-9]+)/i', $text, $matches_bkash)) {
-        return strtolower($matches_bkash[1]);
-    }
-    if (preg_match('/TxnID[:\s]+([A-Za-z0-9]+)/i', $text, $matches_nagad)) {
-        return strtolower($matches_nagad[1]);
-    }
-    return null;
-}
-
-function parse_amount($text) {
-    // Remove commas before parsing
-    $text = str_replace(",", "", $text);
-    if (preg_match('/\bTk\s?([0-9]+(?:\.[0-9]{1,2})?)\b/i', $text, $matches)) {
-        return (float)$matches[1];
-    }
-    return null;
-}
-
-// Function to send message
-function sendMessage($chatId, $text, $replyMarkup = null, $parseMode = null) {
-    global $telegram;
-    $params = ['chat_id' => $chatId, 'text' => $text];
-    if ($replyMarkup) $params['reply_markup'] = $replyMarkup;
-    if ($parseMode) $params['parse_mode'] = $parseMode;
-    return $telegram->sendMessage($params);
-}
-
-// Function to edit message
-function editMessageText($chatId, $messageId, $text, $replyMarkup = null, $parseMode = null) {
-    global $telegram;
-    $params = ['chat_id' => $chatId, 'message_id' => $messageId, 'text' => $text];
-    if ($replyMarkup) $params['reply_markup'] = $replyMarkup;
-    if ($parseMode) $params['parse_mode'] = $parseMode;
-    try {
-        $telegram->editMessageText($params);
-    } catch (Exception $e) {
-        // Log the error, or simply ignore if it's due to message not changing
-        error_log("Failed to edit message: " . $e->getMessage());
-    }
-}
-
-// Function to answer callback query
-function answerCallbackQuery($callbackId, $text = null, $showAlert = false) {
-    global $telegram;
-    $params = ['callback_query_id' => $callbackId];
-    if ($text) $params['text'] = $text;
-    $params['show_alert'] = $showAlert;
-    $telegram->answerCallbackQuery($params);
-}
-
-// Main handler for updates
-function handleUpdate(Update $update) {
-    global $telegram, $data, $products, $balances, $pending_payments, $unmatched_payments, $orders, $total_sales, $vpn_prices, $product_fields, $user_states;
-
-    $chatId = $update->getChat()->getId();
-    $uid = (string) $update->getFrom()->getId();
-    ensure_user($balances, $orders, $uid); // Ensure user data exists
-
-    $message = $update->getMessage();
-    $callbackQuery = $update->getCallbackQuery();
-
-    if ($message) {
-        $text = $message->getText();
-
-        // Check for active user state for multi-step conversations
-        if (isset($user_states[$uid])) {
-            $state = $user_states[$uid];
-            unset($user_states[$uid]); // Clear state after use
-            save_states($user_states);
-
-            if ($state['handler'] === 'save_trx_id') {
-                save_trx_id($message);
-                return;
-            } elseif ($state['handler'] === 'process_add_vpn_account') {
-                process_add_vpn_account($message, $state['vpn_name']);
-                return;
-            }
+        if (process_state_step($uid, $chatId, $text)) {
+            save_data($data);
+            return;
         }
 
         switch (norm_text($text)) {
             case '/start':
-            case '/admin':
-                start_or_admin($message);
+            case 'start':
+                greet_user($chatId, $user);
                 break;
-            case '💳 balance':
-                show_balance($message);
+            case '🏠 main menu':
+            case 'main menu':
+                greet_user($chatId, $user);
                 break;
-            case '🛒 buy products':
-                show_vpn_list($message);
+            case '📬 current email':
+                show_current_email($chatId, $user);
                 break;
-            case '📦 my orders':
-                show_my_orders($message);
+            case '🆕 new random email':
+                $user = assign_random_email_to_user($uid);
+                save_data($data);
+                sendMessage(
+                    $chatId,
+                    "Generated a fresh temp address for you:\n" . $user['email'] . "\n\nUse '📥 Check Inbox' to see new mail.",
+                    main_menu()
+                );
                 break;
-            case '💰 add balance':
-                add_balance_ui($message);
+            case '✍️ custom alias':
+                start_custom_alias_flow($uid, $chatId);
                 break;
-            case '⬅️ main menu (user)':
-                if ($uid == ADMIN_ID) {
-                    back_to_main_menu_admin($message);
-                } else {
-                    echo_all($message); // User shouldn't hit this, but just in case
-                }
-                break;
-            case '📊 total sales':
-                if ($uid == ADMIN_ID) {
-                    show_total_sales($message);
-                } else {
-                    echo_all($message);
-                }
-                break;
-            case '📈 current stock':
-                if ($uid == ADMIN_ID) {
-                    show_current_stock($message);
-                } else {
-                    echo_all($message);
-                }
-                break;
-            case '➕ add vpn account':
-                if ($uid == ADMIN_ID) {
-                    ask_add_vpn_account($message);
-                } else {
-                    echo_all($message);
-                }
+            case '📥 check inbox':
+                show_inbox($chatId, $user);
+                save_data($data);
                 break;
             default:
-                // Admin bKash/Nagad parser for forwarded messages
-                if ($uid == ADMIN_ID && preg_match('/(trxid|txnid|trnx id)/i', $text) && preg_match('/tk/i', $text) && preg_match('/(received|prepaid|cash in)/i', $text)) {
-                    admin_bkash_nagad_parser($message);
-                } else {
-                    echo_all($message);
-                }
+                sendMessage(
+                    $chatId,
+                    "I didn't catch that. Please use the menu buttons below.",
+                    main_menu()
+                );
                 break;
         }
-    } elseif ($callbackQuery) {
-        handleCallbackQuery($callbackQuery);
+    } elseif ($callbackQuery = $update->getCallbackQuery()) {
+        handle_callback_query($callbackQuery);
     }
 
-    save_data($data); // Save data after every update
+    save_data($data);
+    save_states($user_states);
 }
 
-// ========== START COMMANDS ==========
-function start_or_admin($message) {
-    global $telegram, $data, $balances, $orders;
-    $uid = (string) $message->getFrom()->getId();
-    ensure_user($balances, $orders, $uid);
-    if ($uid == ADMIN_ID) {
-        sendMessage($message->getChat()->getId(), "👋 Welcome Admin! Choose an option:", admin_menu_markup());
+// -----------------------------------------------------------------------------
+// Message flows
+// -----------------------------------------------------------------------------
+
+function greet_user(int $chatId, array $user): void
+{
+    $email = $user['email'] ?? null;
+    $message = [
+        "👋 Welcome to your TempMail bot!",
+    ];
+
+    if ($email) {
+        $message[] = '';
+        $message[] = 'Your current address:';
+        $message[] = $email;
     } else {
-        sendMessage($message->getChat()->getId(), "👋 Welcome! Choose an option:", main_menu_markup());
+        $message[] = '';
+        $message[] = "Tap '🆕 New Random Email' to generate your first address.";
+    }
+
+    $message[] = '';
+    $message[] = "Use '📥 Check Inbox' to fetch your latest messages.";
+
+    sendMessage($chatId, implode("\n", $message), main_menu());
+}
+
+function show_current_email(int $chatId, array $user): void
+{
+    $email = $user['email'] ?? null;
+    if (!$email) {
+        sendMessage(
+            $chatId,
+            "You don't have an active temp address yet. Tap '🆕 New Random Email' to create one.",
+            main_menu()
+        );
+        return;
+    }
+
+    $updated = format_timestamp($user['last_updated_at'] ?? $user['created_at'] ?? null);
+
+    $lines = [
+        '📬 Current temp address:',
+        $email,
+    ];
+
+    if ($updated) {
+        $lines[] = '';
+        $lines[] = 'Last changed: ' . $updated;
+    }
+
+    $lines[] = '';
+    $lines[] = "Use '📥 Check Inbox' to read incoming mail.";
+
+    sendMessage($chatId, implode("\n", $lines), main_menu());
+}
+
+function start_custom_alias_flow(string $uid, int $chatId): void
+{
+    global $user_states;
+
+    $user_states[$uid] = ['type' => 'awaiting_alias'];
+    save_states($user_states);
+
+    $forceReply = ForceReply::make(['selective' => true]);
+    sendMessage(
+        $chatId,
+        "Send the alias you want to use.\nAllowed characters: letters, numbers, '.', '-' and '_'.\nLength: 3-30 characters.\nType 'cancel' to abort.",
+        $forceReply
+    );
+}
+
+function show_inbox(int $chatId, array &$user): void
+{
+    $email = $user['email'] ?? null;
+    if (!$email) {
+        sendMessage(
+            $chatId,
+            "You don't have an active temp address yet. Generate one first.",
+            main_menu()
+        );
+        return;
+    }
+
+    $response = perform_tempmail_get('/mails', [
+        'email' => $email,
+        'limit' => DEFAULT_MAIL_LIMIT,
+    ]);
+
+    if (!$response['ok']) {
+        sendMessage(
+            $chatId,
+            '⚠️ Failed to load inbox: ' . $response['error'],
+            main_menu()
+        );
+        return;
+    }
+
+    $result = $response['data'];
+    $mailList = $result['mail_list'] ?? [];
+    $totalCount = (int) ($result['count'] ?? 0);
+
+    $user['last_mail_check'] = timestamp_now();
+    $user['last_mail_id'] = $mailList[0]['mail_id'] ?? null;
+
+    sendMessage(
+        $chatId,
+        sprintf(
+            "Inbox for %s — showing up to %d message(s). Total on server: %d.",
+            $email,
+            DEFAULT_MAIL_LIMIT,
+            $totalCount
+        ),
+        main_menu()
+    );
+
+    if (empty($mailList)) {
+        sendMessage($chatId, 'No messages yet. Try again later.');
+        return;
+    }
+
+    foreach ($mailList as $mail) {
+        $summary = format_mail_summary($mail);
+        $keyboard = Keyboard::make()->inline();
+        $keyboard->row(
+            Keyboard::inlineButton([
+                'text' => '📄 View',
+                'callback_data' => 'open|' . $mail['mail_id'],
+            ])
+        );
+
+        sendMessage($chatId, $summary, $keyboard);
     }
 }
 
-function show_balance($message) {
-    global $balances;
-    $uid = (string) $message->getFrom()->getId();
-    sendMessage($message->getChat()->getId(), sprintf("💳 Your current balance: %.2f৳", $balances[$uid] ?? 0.0), main_menu_markup());
-}
+// -----------------------------------------------------------------------------
+// Callback handling
+// -----------------------------------------------------------------------------
 
-// ========== BUY PRODUCTS ==========
-function show_vpn_list($message) {
-    global $vpn_prices, $products;
-    $keyboard = Keyboard::make()->inline();
-    foreach ($vpn_prices as $name => $data_item) {
-        $price = $data_item["price"];
-        $days = $data_item["days"];
-        $stock_count = count($products[$name] ?? []);
-
-        $status_icon = ($stock_count > 0) ? "✅" : "🔴";
-        $keyboard->row(Keyboard::inlineButton(['text' => "{$name} {$days} Days {$price}৳ {$status_icon}", 'callback_data' => "vpn|{$name}"]));
-    }
-    sendMessage($message->getChat()->getId(), "📋 Available VPNs:", $keyboard);
-}
-
-function handleCallbackQuery($callbackQuery) {
-    global $telegram, $data, $products, $balances, $pending_payments, $unmatched_payments, $orders, $total_sales, $vpn_prices, $product_fields, $user_states;
+function handle_callback_query($callbackQuery): void
+{
+    global $telegram, $users, $user_states, $data;
 
     $chatId = $callbackQuery->getMessage()->getChat()->getId();
-    $messageId = $callbackQuery->getMessage()->getMessageId();
     $uid = (string) $callbackQuery->getFrom()->getId();
-    $callbackData = $callbackQuery->getData();
+    $dataString = (string) $callbackQuery->getData();
+    $user = &ensure_user_profile($users, $uid);
 
-    if (str_starts_with($callbackData, "vpn|")) {
-        $vpn_name = explode("|", $callbackData)[1];
-        $vpn_info = $vpn_prices[$vpn_name] ?? null;
+    if (str_starts_with($dataString, 'domain|')) {
+        $selectedDomain = strtolower(substr($dataString, 7));
+        $state = $user_states[$uid] ?? null;
 
-        if (!$vpn_info) {
-            editMessageText($chatId, $messageId, "❌ VPN not found.");
-            answerCallbackQuery($callbackQuery->getId(), "VPN not found.", true);
+        if (($state['type'] ?? null) !== 'choosing_domain') {
+            answerCallbackQuery($callbackQuery->getId(), 'Please start the alias setup again.');
             return;
         }
 
-        $price = $vpn_info["price"];
-        $days = $vpn_info["days"];
-        $bal = $balances[$uid] ?? 0.0;
-        $stock_count = count($products[$vpn_name] ?? []);
-
-        $keyboard = Keyboard::make()->inline();
-        $message_text = (
-            "🛍 *{$vpn_name}* ({$days} Days)\n" .
-            "Price: {$price}৳\n" .
-            sprintf("Your Balance: %.2f৳\n\n", $bal)
-        );
-
-        if ($stock_count == 0) {
-            answerCallbackQuery($callbackQuery->getId(), "This VPN is currently out of stock. Please choose another.", true);
-            $message_text .= "🚫 This VPN is currently *Out of Stock*.";
-        } elseif ($bal < $price) {
-            answerCallbackQuery($callbackQuery->getId(), "Insufficient balance. Please add funds.", true);
-            $message_text .= "💰 Insufficient balance. Please add funds.";
-            $keyboard->row(Keyboard::inlineButton(['text' => "➕ Add Balance", 'callback_data' => "add_balance_shortcut"]));
-        } else {
-            $message_text .= "Ready to purchase!";
-            $keyboard->row(Keyboard::inlineButton(['text' => "✅ Buy Now", 'callback_data' => "buy|{$vpn_name}"]));
-        }
-
-        $keyboard->row(Keyboard::inlineButton(['text' => "❌ Cancel", 'callback_data' => "cancel_vpn_selection"]));
-        $keyboard->row(Keyboard::inlineButton(['text' => "🏠 Main Menu", 'callback_data' => "back_to_main_menu"]));
-
-        editMessageText($chatId, $messageId, $message_text, $keyboard, "Markdown");
-    } elseif ($callbackData == "cancel_vpn_selection") {
-        editMessageText($chatId, $messageId, "Selection cancelled. Returning to main menu.");
-        sendMessage($chatId, "Choose an option:", main_menu_markup());
-        answerCallbackQuery($callbackQuery->getId(), "Cancelled.");
-    } elseif ($callbackData == "back_to_main_menu") {
-        editMessageText($chatId, $messageId, "Returning to main menu.");
-        sendMessage($chatId, "Choose an option:", main_menu_markup());
-        answerCallbackQuery($callbackQuery->getId(), "Back to main menu.");
-    } elseif (str_starts_with($callbackData, "buy|")) {
-        $vpn_name = explode("|", $callbackData)[1];
-        $vpn_info = $vpn_prices[$vpn_name] ?? null;
-
-        if (!$vpn_info) {
-            editMessageText($chatId, $messageId, "❌ VPN not found.");
-            sendMessage($chatId, "⬅️ Back to menu:", main_menu_markup());
-            answerCallbackQuery($callbackQuery->getId(), "VPN not found.", true);
+        if (!is_valid_domain($selectedDomain)) {
+            answerCallbackQuery($callbackQuery->getId(), 'Unsupported domain.');
             return;
         }
 
-        $price = $vpn_info["price"];
-        $user_balance = $balances[$uid] ?? 0.0;
-        $vpn_stock = $products[$vpn_name] ?? [];
+        $alias = (string) $state['alias'];
+        unset($user_states[$uid]);
+        save_states($user_states);
 
-        if ($user_balance >= $price && count($vpn_stock) > 0) {
-            $item = array_shift($products[$vpn_name]); // Take one item from stock
-            $balances[$uid] = round($user_balance - $price, 2); // Update balance
-            $orders[$uid][] = ["vpn_name" => $vpn_name, "item" => $item, "timestamp" => date("Y-m-d H:i:s")];
+        $user = assign_email_profile($users, $uid, $alias, $selectedDomain);
+        save_data($data);
 
-            $total_sales += $price;
-            save_data($data);
-
-            $msg_details = "🎁 Your *{$vpn_name}* VPN details ({$vpn_info['days']} Days ⭐):\n\n";
-
-            $fields_to_display = $product_fields[$vpn_name] ?? ["Gmail", "Password"];
-
-            foreach ($fields_to_display as $field_name) {
-                $item_key = str_replace(" ", "_", strtolower($field_name));
-                $msg_details .= "*{$field_name}* ➡ `{$item[$item_key] ?? 'N/A'}`\n";
-            }
-
-            editMessageText($chatId, $messageId, $msg_details, null, "Markdown");
-            sendMessage($chatId, "✅ Purchase successful! You can find this in '📦 My Orders'.", main_menu_markup());
-            answerCallbackQuery($callbackQuery->getId(), "Purchase successful!", true);
-        } else {
-            $error_msg = "";
-            if (count($vpn_stock) == 0) {
-                $error_msg = "🚫 This VPN is currently *Out of Stock*.";
-            } elseif ($user_balance < $price) {
-                $error_msg = "💰 Insufficient balance. Please add funds.";
-            } else {
-                $error_msg = "❌ VPN unavailable or insufficient balance. Please try again.";
-            }
-
-            editMessageText($chatId, $messageId, "{$error_msg}\n\n🏠 Returning to main menu.", null, "Markdown");
-            sendMessage($chatId, "Choose an option:", main_menu_markup());
-            answerCallbackQuery($callbackQuery->getId(), $error_msg, true);
-        }
-    } elseif ($callbackData == "add_balance_shortcut") {
-        add_balance_shortcut($callbackQuery);
-    } elseif (str_starts_with($callbackData, "add_balance_")) {
-        $method = ucfirst(explode("_", $callbackData)[2]);
-        $keyboard = Keyboard::make()->inline();
-        $keyboard->row(Keyboard::inlineButton(['text' => "✅ Payment Done", 'callback_data' => "send_trx"]));
-
-        editMessageText(
-            $chatId, $messageId,
-            "Send money to our {$method} number:\n`" . PAYMENT_NUMBER . "`\n\n" .
-            "After sending money, tap '✅ Payment Done' and enter your Transaction ID.",
-            $keyboard, "Markdown"
+        answerCallbackQuery($callbackQuery->getId(), 'Updated!');
+        sendMessage(
+            $chatId,
+            sprintf("Your new temp address is:\n%s", $user['email']),
+            main_menu()
         );
-        answerCallbackQuery($callbackQuery->getId(), "Showing {$method} payment details.");
-    } elseif ($callbackData == "send_trx") {
-        $user_states[$uid] = ['handler' => 'save_trx_id'];
+    } elseif ($dataString === 'cancel_domain') {
+        unset($user_states[$uid]);
+        save_states($user_states);
+        answerCallbackQuery($callbackQuery->getId(), 'Cancelled.');
+        sendMessage($chatId, 'Custom alias setup cancelled.', main_menu());
+    } elseif (str_starts_with($dataString, 'open|')) {
+        $mailId = substr($dataString, 5);
+        if (!ctype_digit($mailId)) {
+            answerCallbackQuery($callbackQuery->getId(), 'Invalid mail id.');
+            return;
+        }
+
+        $email = $user['email'] ?? null;
+        if (!$email) {
+            answerCallbackQuery($callbackQuery->getId(), 'No active temp address.');
+            sendMessage($chatId, "Generate an address first using '🆕 New Random Email'.", main_menu());
+            return;
+        }
+
+        $response = perform_tempmail_get('/mails/' . $mailId, ['email' => $email]);
+
+        if (!$response['ok']) {
+            answerCallbackQuery($callbackQuery->getId(), 'Failed to load message.');
+            sendMessage($chatId, '⚠️ Could not load that message: ' . $response['error']);
+            return;
+        }
+
+        $mail = $response['data'];
+        $body = extract_mail_body($mail);
+        $messageText = format_mail_detail($mail, $body);
+
+        answerCallbackQuery($callbackQuery->getId(), 'Opening message...');
+        sendMessage($chatId, $messageText);
+    } else {
+        answerCallbackQuery($callbackQuery->getId(), 'Unsupported action.');
+    }
+}
+
+// -----------------------------------------------------------------------------
+// State machine helpers
+// -----------------------------------------------------------------------------
+
+function process_state_step(string $uid, int $chatId, ?string $text): bool
+{
+    global $user_states;
+
+    if (!isset($user_states[$uid])) {
+        return false;
+    }
+
+    $state = $user_states[$uid];
+    $normalized = norm_text((string) $text);
+
+    if (in_array($normalized, ['cancel', '/cancel', '❌ cancel'], true)) {
+        unset($user_states[$uid]);
+        save_states($user_states);
+        sendMessage($chatId, 'Custom alias flow cancelled.', main_menu());
+        return true;
+    }
+
+    if (($state['type'] ?? null) === 'awaiting_alias') {
+        $alias = sanitize_alias_input((string) $text);
+        if (!is_valid_alias($alias)) {
+            sendMessage(
+                $chatId,
+                "Alias must be 3-30 characters using letters, numbers, '.', '-' or '_' only. Try again or type 'cancel'."
+            );
+            return true;
+        }
+
+        $user_states[$uid] = ['type' => 'choosing_domain', 'alias' => $alias];
         save_states($user_states);
 
-        $forceReply = ForceReply::make(['selective' => true]);
-        sendMessage($chatId, "📥 Enter your TRX ID:", $forceReply);
-        answerCallbackQuery($callbackQuery->getId(), "Please send your TRX ID.");
-    } elseif (str_starts_with($callbackData, "admin_add_vpn|")) {
-        $vpn_name = explode("|", $callbackData)[1];
-        
-        $user_states[$uid] = ['handler' => 'process_add_vpn_account', 'vpn_name' => $vpn_name];
-        save_states($user_states);
+        sendMessage(
+            $chatId,
+            sprintf('Great! Pick a domain for %s.', $alias),
+            domain_selection_keyboard()
+        );
+        return true;
+    }
 
-        $prompt_fields = $product_fields[$vpn_name] ?? ["Gmail", "Password"];
-        
-        $prompt_text = "You selected *{$vpn_name}*.\n\nPlease send the VPN account details in the following format:\n\n";
-        $format_example = "";
-        foreach ($prompt_fields as $field) {
-            $format_example .= "*{$field}*:your_". strtolower(str_replace(" ", "_", $field)) . "_value\n";
+    if (($state['type'] ?? null) === 'choosing_domain') {
+        sendMessage(
+            $chatId,
+            'Please choose a domain using the buttons below.',
+            domain_selection_keyboard()
+        );
+        return true;
+    }
+
+    // Unknown state fallback
+    unset($user_states[$uid]);
+    save_states($user_states);
+    return false;
+}
+
+// -----------------------------------------------------------------------------
+// API helpers
+// -----------------------------------------------------------------------------
+
+function perform_tempmail_get(string $path, array $query = []): array
+{
+    $url = TEMPMAIL_API_BASE . $path;
+    if ($query) {
+        $url .= '?' . http_build_query($query);
+    }
+
+    $curl = curl_init($url);
+    curl_setopt_array($curl, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_TIMEOUT => 15,
+        CURLOPT_FAILONERROR => false,
+        CURLOPT_HTTPHEADER => ['Accept: application/json'],
+        CURLOPT_USERAGENT => TEMPMAIL_USER_AGENT,
+    ]);
+
+    $body = curl_exec($curl);
+    if ($body === false) {
+        $error = curl_error($curl);
+        curl_close($curl);
+        return ['ok' => false, 'error' => $error ?: 'cURL error'];
+    }
+
+    $status = curl_getinfo($curl, CURLINFO_HTTP_CODE);
+    curl_close($curl);
+
+    $json = json_decode($body, true);
+    if (!is_array($json)) {
+        return ['ok' => false, 'error' => 'Invalid JSON from TempMail'];
+    }
+
+    if ($status < 200 || $status >= 300) {
+        $errorText = $json['err']['message'] ?? ('HTTP ' . $status);
+        return ['ok' => false, 'error' => $errorText];
+    }
+
+    if (($json['result'] ?? true) === false && isset($json['err']['message'])) {
+        return ['ok' => false, 'error' => $json['err']['message']];
+    }
+
+    return ['ok' => true, 'data' => $json];
+}
+
+// -----------------------------------------------------------------------------
+// Formatting helpers
+// -----------------------------------------------------------------------------
+
+function format_mail_summary(array $mail): string
+{
+    $fromName = trim((string) ($mail['from_name'] ?? ''));
+    $fromMail = trim((string) ($mail['from_mail'] ?? ''));
+    $subject = trim((string) ($mail['subject'] ?? '(No subject)'));
+    $time = trim((string) ($mail['time'] ?? ''));
+    $attachments = (int) ($mail['attachment_count'] ?? 0);
+
+    $from = $fromName !== '' ? $fromName : ($fromMail !== '' ? $fromMail : 'Unknown sender');
+
+    $lines = [
+        '📨 Mail ID: ' . ($mail['mail_id'] ?? 'N/A'),
+        'From: ' . $from,
+        'Subject: ' . ($subject !== '' ? $subject : '(No subject)'),
+    ];
+
+    if ($time !== '') {
+        $lines[] = 'Received: ' . $time . ' (server time)';
+    }
+
+    if ($attachments > 0) {
+        $lines[] = 'Attachments: ' . $attachments;
+    }
+
+    $lines[] = "Tap '📄 View' to read.";
+
+    return implode("\n", $lines);
+}
+
+function extract_mail_body(array $mail): string
+{
+    $text = trim((string) ($mail['text'] ?? ''));
+
+    if ($text === '' && isset($mail['html'])) {
+        $html = (string) $mail['html'];
+        $text = trim(strip_tags(html_entity_decode($html)));
+    }
+
+    if ($text === '') {
+        $text = '(No body content)';
+    }
+
+    return truncate_text($text, 3500);
+}
+
+function format_mail_detail(array $mail, string $body): string
+{
+    $lines = [];
+    $subject = trim((string) ($mail['subject'] ?? '(No subject)'));
+    $from = trim((string) ($mail['from'] ?? $mail['from_mail'] ?? 'Unknown sender'));
+    $to = trim((string) ($mail['to'] ?? ''));  
+    $date = trim((string) ($mail['date'] ?? ''));
+
+    $lines[] = 'Subject: ' . ($subject !== '' ? $subject : '(No subject)');
+    $lines[] = 'From: ' . ($from !== '' ? $from : 'Unknown sender');
+    if ($to !== '') {
+        $lines[] = 'To: ' . $to;
+    }
+    if ($date !== '') {
+        $lines[] = 'Date: ' . $date;
+    }
+
+    $attachments = $mail['attachments'] ?? [];
+    if (is_array($attachments) && count($attachments) > 0) {
+        $lines[] = 'Attachments: ' . count($attachments) . ' (download via https://tempmail.plus)';
+    }
+
+    $lines[] = str_repeat('-', 32);
+    $lines[] = $body;
+
+    return implode("\n", $lines);
+}
+
+function truncate_text(string $text, int $limit): string
+{
+    if (function_exists('mb_strlen')) {
+        if (mb_strlen($text, 'UTF-8') <= $limit) {
+            return $text;
         }
-        
-        $prompt_text .= "`" . trim($format_example) . "`";
-
-        $forceReply = ForceReply::make(['selective' => true]);
-        sendMessage($chatId, $prompt_text, $forceReply, "Markdown");
-        answerCallbackQuery($callbackQuery->getId(), "Ready to add {$vpn_name} account.");
+        return mb_substr($text, 0, $limit - 20, 'UTF-8') . "\n...\n(message truncated)";
     }
+
+    if (strlen($text) <= $limit) {
+        return $text;
+    }
+
+    return substr($text, 0, $limit - 20) . "\n...\n(message truncated)";
 }
 
-// ========== MY ORDERS ==========
-function show_my_orders($message) {
-    global $orders, $product_fields;
-    $uid = (string) $message->getFrom()->getId();
-    $user_orders = $orders[$uid] ?? [];
+// -----------------------------------------------------------------------------
+// Utility helpers
+// -----------------------------------------------------------------------------
 
-    if (empty($user_orders)) {
-        sendMessage($message->getChat()->getId(), "You haven't purchased any VPNs yet! Go to '🛒 Buy Products' to get started.", main_menu_markup());
-        return;
-    }
+function main_menu(): Keyboard
+{
+    return Keyboard::make([
+        'keyboard' => [
+            ['📬 Current Email', '📥 Check Inbox'],
+            ['🆕 New Random Email', '✍️ Custom Alias'],
+        ],
+        'resize_keyboard' => true,
+        'one_time_keyboard' => false,
+    ]);
+}
 
-    $order_list_text = "🛍 Your Recent Orders:\n\n";
-    // Show last 5 orders
-    $recent_orders = array_slice($user_orders, -5);
+function domain_selection_keyboard(): Keyboard
+{
+    $keyboard = Keyboard::make()->inline();
+    $row = [];
 
-    foreach ($recent_orders as $i => $order_item) {
-        $vpn_name = $order_item["vpn_name"] ?? "N/A";
-        $item_details = $order_item["item"] ?? [];
-        $timestamp = $order_item["timestamp"] ?? "N/A";
+    foreach (TEMPMAIL_DOMAINS as $domain) {
+        $row[] = Keyboard::inlineButton([
+            'text' => '@' . $domain,
+            'callback_data' => 'domain|' . $domain,
+        ]);
 
-        $order_list_text .= "*" . ($i + 1) . ". {$vpn_name}* (Purchased: {$timestamp})\n";
-
-        $fields_to_display = $product_fields[$vpn_name] ?? ["Gmail", "Password"];
-        foreach ($fields_to_display as $field_name) {
-            $item_key = str_replace(" ", "_", strtolower($field_name));
-            $order_list_text .= "  *{$field_name}:* `{$item_details[$item_key] ?? 'N/A'}`\n";
+        if (count($row) === 3) {
+            $keyboard->row(...$row);
+            $row = [];
         }
-        $order_list_text .= "\n";
     }
 
-    sendMessage($message->getChat()->getId(), $order_list_text, main_menu_markup(), "Markdown");
-}
-
-
-// ========== ADD BALANCE ==========
-function add_balance_ui($message) {
-    $keyboard = Keyboard::make()->inline();
-    $keyboard->row(Keyboard::inlineButton(['text' => "bKash 🔴", 'callback_data' => "add_balance_bkash"]));
-    $keyboard->row(Keyboard::inlineButton(['text' => "Nagad 🟠", 'callback_data' => "add_balance_nagad"]));
-    sendMessage($message->getChat()->getId(), "Choose your payment method:", $keyboard);
-}
-
-function add_balance_shortcut($callbackQuery) {
-    $chatId = $callbackQuery->getMessage()->getChat()->getId();
-    $messageId = $callbackQuery->getMessage()->getMessageId();
-    $keyboard = Keyboard::make()->inline();
-    $keyboard->row(Keyboard::inlineButton(['text' => "bKash 🔴", 'callback_data' => "add_balance_bkash"]));
-    $keyboard->row(Keyboard::inlineButton(['text' => "Nagad 🟠", 'callback_data' => "add_balance_nagad"]));
-    editMessageText($chatId, $messageId, "Choose your payment method:", $keyboard);
-    answerCallbackQuery($callbackQuery->getId(), "Redirecting to Add Balance section.");
-}
-
-function save_trx_id($message) {
-    global $data, $balances, $pending_payments, $unmatched_payments;
-    $uid = (string) $message->getFrom()->getId();
-    $chatId = $message->getChat()->getId();
-    $trx = norm_text($message->getText());
-
-    if (!preg_match('/^[A-Za-z0-9]+$/', $trx)) {
-        sendMessage($chatId, "❌ Invalid TRX ID format. Please enter a valid Transaction ID.");
-        sendMessage($chatId, "⬅️ Back to menu:", main_menu_markup());
-        return;
+    if (!empty($row)) {
+        $keyboard->row(...$row);
     }
 
-    if (isset($pending_payments[$trx])) {
-        sendMessage($chatId, "⏳ This TRX ID is already pending admin confirmation.");
-        sendMessage($chatId, "⬅️ Back to menu:", main_menu_markup());
-        return;
+    $keyboard->row(Keyboard::inlineButton(['text' => '❌ Cancel', 'callback_data' => 'cancel_domain']));
+
+    return $keyboard;
+}
+
+function norm_text($value): string
+{
+    if (!is_string($value)) {
+        return '';
     }
 
-    $pending_payments[$trx] = $uid;
+    $trimmed = trim($value);
+    $lower = function_exists('mb_strtolower')
+        ? mb_strtolower($trimmed, 'UTF-8')
+        : strtolower($trimmed);
 
-    if (isset($unmatched_payments[$trx])) {
-        $amt = $unmatched_payments[$trx];
-        unset($unmatched_payments[$trx]); // Remove from unmatched
-        $balances[$uid] = round(($balances[$uid] ?? 0.0) + $amt, 2);
-        save_data($data);
-        sendMessage($chatId, "✅ Balance added: {$amt} TK (auto-confirmed)");
-        sendMessage(ADMIN_ID, "✅ Auto-confirmed TRX `". strtoupper($trx) . "` for user `{$uid}`. Amount: {$amt} TK", null, "Markdown");
+    $parts = array_filter(explode(' ', $lower));
+    return implode(' ', $parts);
+}
+
+function sanitize_alias_input(string $input): string
+{
+    $alias = strtolower(trim($input));
+    $alias = preg_replace('/\s+/', '', $alias);
+    return preg_replace('/[^a-z0-9._-]/', '', $alias) ?? '';
+}
+
+function is_valid_alias(string $alias): bool
+{
+    $length = strlen($alias);
+    if ($length < 3 || $length > 30) {
+        return false;
+    }
+
+    return (bool) preg_match('/^[a-z0-9._-]+$/', $alias);
+}
+
+function is_valid_domain(string $domain): bool
+{
+    return in_array($domain, TEMPMAIL_DOMAINS, true);
+}
+
+function get_random_domain(): string
+{
+    $domains = TEMPMAIL_DOMAINS;
+    return $domains[random_int(0, count($domains) - 1)];
+}
+
+function generate_random_alias(int $length = 10): string
+{
+    $alphabet = 'abcdefghijklmnopqrstuvwxyz0123456789';
+    $alias = '';
+    $max = strlen($alphabet) - 1;
+
+    for ($i = 0; $i < $length; $i++) {
+        $alias .= $alphabet[random_int(0, $max)];
+    }
+
+    return $alias;
+}
+
+function timestamp_now(): string
+{
+    return gmdate('c');
+}
+
+function format_timestamp(?string $iso): ?string
+{
+    if (!$iso) {
+        return null;
+    }
+
+    $dt = DateTime::createFromFormat(DateTime::ATOM, $iso);
+    if (!$dt) {
+        $dt = new DateTime($iso);
+    }
+
+    if ($dt) {
+        $dt->setTimezone(new DateTimeZone('UTC'));
+        return $dt->format('Y-m-d H:i:s T');
+    }
+
+    return null;
+}
+
+function sendMessage(int $chatId, string $text, $replyMarkup = null): void
+{
+    global $telegram;
+
+    $params = [
+        'chat_id' => $chatId,
+        'text' => $text,
+    ];
+
+    if ($replyMarkup) {
+        $params['reply_markup'] = $replyMarkup;
+    }
+
+    $telegram->sendMessage($params);
+}
+
+function answerCallbackQuery(string $callbackId, string $text = null, bool $alert = false): void
+{
+    global $telegram;
+
+    $params = ['callback_query_id' => $callbackId];
+    if ($text !== null) {
+        $params['text'] = $text;
+    }
+    if ($alert) {
+        $params['show_alert'] = true;
+    }
+
+    $telegram->answerCallbackQuery($params);
+}
+
+// -----------------------------------------------------------------------------
+// Data persistence helpers
+// -----------------------------------------------------------------------------
+
+function load_data(): array
+{
+    if (file_exists(DATA_FILE)) {
+        $decoded = json_decode(file_get_contents(DATA_FILE), true);
+        $data = is_array($decoded) ? $decoded : [];
     } else {
-        save_data($data);
-        sendMessage($chatId, "✅ TRX ID received. Awaiting admin confirmation.");
-        sendMessage(ADMIN_ID, "💳 *Payment Request*\nTRX ID: `". strtoupper($trx) . "`\nUser ID: `{$uid}`\n\nForward the bKash/Nagad SMS here to confirm.", null, "Markdown");
+        $data = [];
     }
 
-    sendMessage($chatId, "⬅️ Back to menu:", main_menu_markup());
+    if (!isset($data['users']) || !is_array($data['users'])) {
+        $data['users'] = [];
+    }
+
+    return $data;
 }
 
-function admin_bkash_nagad_parser($message) {
-    global $data, $balances, $pending_payments, $unmatched_payments;
-    $txt = $message->getText();
-    $trx = parse_trx_id($txt);
-    $amt = parse_amount($txt);
+function save_data(array $data): void
+{
+    file_put_contents(DATA_FILE, json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
+}
 
-    if (!$trx || $amt === null) {
-        sendMessage($message->getChat()->getId(), "❌ Could not extract TRX ID or amount from the SMS.", null, "Markdown", $message->getMessageId());
-        return;
+function load_states(): array
+{
+    if (file_exists(STATE_FILE)) {
+        $decoded = json_decode(file_get_contents(STATE_FILE), true);
+        return is_array($decoded) ? $decoded : [];
     }
 
-    if (isset($pending_payments[$trx])) {
-        $uid = $pending_payments[$trx];
-        unset($pending_payments[$trx]); // Remove from pending
-        $balances[$uid] = round(($balances[$uid] ?? 0.0) + $amt, 2);
-        save_data($data);
-        sendMessage($uid, "✅ Your balance has been topped up: {$amt} TK\nTransaction ID: `". strtoupper($trx) . "`", null, "Markdown");
-        sendMessage($message->getChat()->getId(), "✅ Auto-confirmed.\nUser: `{$uid}`\nAmount: {$amt} TK\nTRX: `". strtoupper($trx) . "`", null, "Markdown", $message->getMessageId());
-    } elseif (!isset($unmatched_payments[$trx])) {
-        $unmatched_payments[$trx] = $amt;
-        save_data($data);
-        sendMessage($message->getChat()->getId(), "⚠️ SMS saved. No pending user request found for TRX ID: `". strtoupper($trx) . "`. Will auto-confirm when user provides TRX ID.\nAmount: {$amt} TK", null, "Markdown", $message->getMessageId());
+    return [];
+}
+
+function save_states(array $states): void
+{
+    file_put_contents(STATE_FILE, json_encode($states, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
+}
+
+function &ensure_user_profile(array &$users, string $uid): array
+{
+    if (!isset($users[$uid]) || !is_array($users[$uid])) {
+        $users[$uid] = create_profile(generate_random_alias(), get_random_domain());
     } else {
-        sendMessage($message->getChat()->getId(), "ℹ️ This TRX ID `". strtoupper($trx) . "` is already in unmatched payments.", null, "Markdown", $message->getMessageId());
-    }
-}
-
-// ========== ADMIN FEATURES ==========
-function back_to_main_menu_admin($message) {
-    sendMessage($message->getChat()->getId(), "Returning to main user menu.", main_menu_markup());
-}
-
-function show_total_sales($message) {
-    global $total_sales;
-    sendMessage($message->getChat()->getId(), sprintf("📈 Total Sales Revenue: %.2f৳", $total_sales), admin_menu_markup());
-}
-
-function show_current_stock($message) {
-    global $vpn_prices, $products;
-    $stock_report = "📦 Current VPN Stock:\n\n";
-    $has_stock = false;
-    $sorted_vpn_names = array_keys($vpn_prices);
-    sort($sorted_vpn_names); // Sort for consistent display
-
-    foreach ($sorted_vpn_names as $vpn_name) {
-        $stock_list = $products[$vpn_name] ?? [];
-        $stock_report .= "*{$vpn_name}:* " . count($stock_list) . " available\n";
-        if (count($stock_list) > 0) {
-            $has_stock = true;
-        }
+        $users[$uid] = normalise_profile($users[$uid]);
     }
 
-    if (!$has_stock) {
-        $stock_report .= "No VPNs currently in stock.";
-    }
-
-    sendMessage($message->getChat()->getId(), $stock_report, admin_menu_markup(), "Markdown");
+    return $users[$uid];
 }
 
-function ask_add_vpn_account($message) {
-    global $vpn_prices;
-    $keyboard = Keyboard::make()->inline();
-    $sorted_vpn_names = array_keys($vpn_prices);
-    sort($sorted_vpn_names); // Sort for consistent display
-
-    foreach ($sorted_vpn_names as $name) {
-        $keyboard->row(Keyboard::inlineButton(['text' => $name, 'callback_data' => "admin_add_vpn|{$name}"]));
+function create_profile(string $alias, string $domain): array
+{
+    $alias = sanitize_alias_input($alias);
+    if (!is_valid_alias($alias)) {
+        $alias = generate_random_alias();
     }
-    sendMessage($message->getChat()->getId(), "Which VPN account do you want to add stock for?", $keyboard);
+
+    if (!is_valid_domain($domain)) {
+        $domain = TEMPMAIL_DOMAINS[0];
+    }
+
+    $now = timestamp_now();
+
+    return [
+        'alias' => $alias,
+        'domain' => $domain,
+        'email' => sprintf('%s@%s', $alias, $domain),
+        'created_at' => $now,
+        'last_updated_at' => $now,
+        'last_mail_check' => null,
+        'last_mail_id' => null,
+    ];
 }
 
-function process_add_vpn_account($message, $vpn_name) {
-    global $data, $products, $product_fields;
-    $txt = $message->getText();
-    $chatId = $message->getChat()->getId();
-    $details = [];
-    $lines = explode("\n", $txt);
+function normalise_profile(array $profile): array
+{
+    $alias = sanitize_alias_input((string) ($profile['alias'] ?? ''));
+    if (!is_valid_alias($alias)) {
+        $alias = generate_random_alias();
+    }
 
-    $required_fields_for_vpn = $product_fields[$vpn_name] ?? ["Gmail", "Password"];
-    $parsed_count = 0;
+    $domain = strtolower(trim((string) ($profile['domain'] ?? '')));
+    if (!is_valid_domain($domain)) {
+        $domain = TEMPMAIL_DOMAINS[0];
+    }
 
-    foreach ($lines as $line) {
-        if (str_contains($line, ':')) {
-            list($key, $value) = explode(':', $line, 2);
-            $standardized_key = str_replace(" ", "_", strtolower(trim($key)));
-            $details[$standardized_key] = trim($value);
-            $parsed_count++;
-        }
+    $profile['alias'] = $alias;
+    $profile['domain'] = $domain;
+    $profile['email'] = sprintf('%s@%s', $alias, $domain);
+    $profile['created_at'] = $profile['created_at'] ?? timestamp_now();
+    $profile['last_updated_at'] = $profile['last_updated_at'] ?? $profile['created_at'];
+    $profile['last_mail_check'] = $profile['last_mail_check'] ?? null;
+    $profile['last_mail_id'] = $profile['last_mail_id'] ?? null;
+
+    return $profile;
+}
+
+function assign_email_profile(array &$users, string $uid, string $alias, string $domain): array
+{
+    $now = timestamp_now();
+    $profile = $users[$uid] ?? [];
+
+    if (!isset($profile['created_at'])) {
+        $profile['created_at'] = $now;
+    }
+
+    $alias = sanitize_alias_input($alias);
+    if (!is_valid_alias($alias)) {
+        $alias = generate_random_alias();
+    }
+
+    $domain = strtolower(trim($domain));
+    if (!is_valid_domain($domain)) {
+        $domain = TEMPMAIL_DOMAINS[0];
+    }
+
+    $profile['alias'] = $alias;
+    $profile['domain'] = $domain;
+    $profile['email'] = sprintf('%s@%s', $alias, $domain);
+    $profile['last_updated_at'] = $now;
+    $profile['last_mail_check'] = null;
+    $profile['last_mail_id'] = null;
+
+    $users[$uid] = $profile;
+    return $users[$uid];
+}
+
+function assign_random_email_to_user(string $uid): array
+{
+    global $users;
+
+    return assign_email_profile($users, $uid, generate_random_alias(), get_random_domain());
+}
+
